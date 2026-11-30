@@ -1616,3 +1616,205 @@ test('a since record that still carries an absorbed key is honoured', () => {
   for (const line of ['A n3.ts +2 -0', 'A n4.ts +2 -0']) assert.ok(body(out).includes(line), `${line}\n${out.reason}`);
   assert.ok(!out.reason.includes('n1.ts') && !out.reason.includes('n2.ts'), out.reason);
 });
+
+// A subagent's stop, as the harness sends it: its own id, and its parent's.
+const sub = (cwd, id, parent) => ({ cwd, sessionId: id, agentId: id, agentType: 'Worker', parentAgentId: parent, stop_hook_active: false });
+const lists = (out, ...files) => {
+  assert.equal(out.decision, 'block', JSON.stringify(out));
+  for (const f of files) assert.ok(body(out).some((l) => l.startsWith(`A ${f} `) || l.startsWith(`M ${f} `)), `${f}\n${out.reason}`);
+};
+
+test('a parent is asked about what a background subagent wrote between its turns', () => {
+  const repo = makeHookRepo();
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  assert.deepEqual(hook(P), {});
+  turn({ cwd: repo, sessionId: 'C' });
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  lists(hook(sub(repo, 'C', 'P')), 'n1.ts', 'n2.ts');
+  turn(P);
+  lists(hook(P), 'n1.ts', 'n2.ts');
+  assert.deepEqual(hook(P), {}, 'the parent is asked once');
+  assert.equal(git(repo, 'status', '--porcelain'), '?? n1.ts\n?? n2.ts', 'the hook writes nothing in the working tree');
+});
+
+test('a background subagent that never sent a turn start is handed up too, with snake_case keys', () => {
+  const repo = makeHookRepo();
+  const P = { cwd: repo, session_id: 'P' };
+  turn(P);
+  assert.deepEqual(hook(P), {});
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  lists(hook({ cwd: repo, session_id: 'C', agent_id: 'C', parent_agent_id: 'P' }), 'n1.ts', 'n2.ts');
+  turn(P);
+  lists(hook(P), 'n1.ts', 'n2.ts');
+  assert.deepEqual(hook(P), {});
+});
+
+test('the parent\'s own edit of its open turn and its subagent\'s files are asked together', () => {
+  const repo = makeHookRepo();
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  write(repo, 'a.ts', lines(6));
+  turn({ cwd: repo, sessionId: 'C' });
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  hook(sub(repo, 'C', 'P'));
+  lists(hook(P), 'a.ts', 'n1.ts', 'n2.ts');
+});
+
+test('a subagent still writing when the parent\'s next turn starts: its later files are asked, the first once', () => {
+  const repo = makeHookRepo();
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  turn({ cwd: repo, sessionId: 'C' });
+  write(repo, 'n1.ts', lines(2));
+  const first = hook(P);
+  turn(P);
+  write(repo, 'n2.ts', lines(2));
+  write(repo, 'n3.ts', lines(2));
+  hook(sub(repo, 'C', 'P'));
+  turn(P);
+  const out = hook(P);
+  lists(out, 'n2.ts', 'n3.ts');
+  const told = [first, out].filter((o) => o.reason && body(o).includes('A n1.ts +2 -0')).length;
+  assert.ok(told <= 1, `n1.ts told ${told} times`);
+});
+
+test('a parent that never saw the subagent\'s first file in a stop still gets it, from the older turn start', () => {
+  const repo = makeHookRepo();
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  assert.deepEqual(hook(P), {});
+  turn({ cwd: repo, sessionId: 'C' });
+  write(repo, 'n1.ts', lines(2));
+  turn(P);
+  assert.deepEqual(hook(P), {}, 'the parent\'s turn changed nothing');
+  write(repo, 'n2.ts', lines(2));
+  hook(sub(repo, 'C', 'P'));
+  turn(P);
+  lists(hook(P), 'n1.ts', 'n2.ts');
+});
+
+test('the owner\'s edit after a subagent stopped stays out of the parent\'s audit', () => {
+  const repo = makeHookRepo({ 'a.ts': lines(5), 'o.ts': lines(5) });
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  assert.deepEqual(hook(P), {});
+  turn({ cwd: repo, sessionId: 'C' });
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  hook(sub(repo, 'C', 'P'));
+  write(repo, 'o.ts', lines(9)); // the owner
+  turn(P);
+  const out = hook(P);
+  lists(out, 'n1.ts', 'n2.ts');
+  assert.ok(!out.reason.includes('o.ts'), out.reason);
+});
+
+test('two subagents: one audit for the parent lists the files of both', () => {
+  const repo = makeHookRepo();
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  assert.deepEqual(hook(P), {});
+  turn({ cwd: repo, sessionId: 'C1' });
+  turn({ cwd: repo, sessionId: 'C2' });
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  hook(sub(repo, 'C1', 'P'));
+  write(repo, 'm1.ts', lines(2));
+  write(repo, 'm2.ts', lines(2));
+  hook(sub(repo, 'C2', 'P'));
+  turn(P);
+  lists(hook(P), 'n1.ts', 'n2.ts', 'm1.ts', 'm2.ts');
+  assert.deepEqual(hook(P), {});
+});
+
+test('a small subagent change keeps the parent silent until a second one takes it past small', () => {
+  const repo = makeHookRepo({ 'a.ts': lines(5), 'b.ts': lines(5) });
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  assert.deepEqual(hook(P), {});
+  turn({ cwd: repo, sessionId: 'C1' });
+  write(repo, 'a.ts', lines(6));
+  assert.deepEqual(hook(sub(repo, 'C1', 'P')), {}, 'a small change is not blocked');
+  turn(P);
+  assert.deepEqual(hook(P), {}, 'the parent\'s change is still small');
+  turn({ cwd: repo, sessionId: 'C2' });
+  write(repo, 'b.ts', lines(6));
+  assert.deepEqual(hook(sub(repo, 'C2', 'P')), {});
+  turn(P);
+  lists(hook(P), 'a.ts', 'b.ts');
+});
+
+test('a subagent of a subagent: the top session is asked about its files', () => {
+  const repo = makeHookRepo();
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  assert.deepEqual(hook(P), {});
+  turn({ cwd: repo, sessionId: 'C' });
+  assert.deepEqual(hook(sub(repo, 'C', 'P')), {});
+  turn({ cwd: repo, sessionId: 'G' });
+  write(repo, 'g1.ts', lines(2));
+  write(repo, 'g2.ts', lines(2));
+  lists(hook(sub(repo, 'G', 'C')), 'g1.ts', 'g2.ts');
+  turn({ cwd: repo, sessionId: 'C' });
+  hook(sub(repo, 'C', 'P'));
+  turn(P);
+  lists(hook(P), 'g1.ts', 'g2.ts');
+});
+
+test('no parent id, or one equal to the session id, hands nothing to another session', () => {
+  for (const extra of [{}, { parentAgentId: 'C' }, { parent_agent_id: 'C' }, { parentAgentId: '' }]) {
+    const repo = makeHookRepo();
+    turn({ cwd: repo, sessionId: 'P' });
+    turn({ cwd: repo, sessionId: 'C' });
+    const before = spFiles(repo);
+    write(repo, 'n1.ts', lines(2));
+    write(repo, 'n2.ts', lines(2));
+    lists(hook({ cwd: repo, sessionId: 'C', agentId: 'C', ...extra }), 'n1.ts', 'n2.ts');
+    const own = new Set([`since-${sidHash('C')}`, `audit-${sidHash('C')}.txt`]);
+    const fresh = spFiles(repo).filter((f) => !before.includes(f));
+    assert.deepEqual(fresh.filter((f) => !own.has(f.split('/').pop())), [], JSON.stringify(extra));
+  }
+});
+
+test('a parent in the main checkout is asked about the worktree its subagent wrote in', () => {
+  const { main, wt } = makeWorktreeSetup();
+  const P = { cwd: main, sessionId: 'P' };
+  turn(P);
+  assert.deepEqual(hook(P), {});
+  turn({ cwd: main, sessionId: 'C' });
+  write(wt, 'n1.ts', lines(2));
+  write(wt, 'n2.ts', lines(2));
+  edited({ cwd: main, sessionId: 'C', tool_name: 'Edit', tool_input: { file_path: join(wt, 'n1.ts') } });
+  lists(hook(sub(main, 'C', 'P')), 'n1.ts', 'n2.ts');
+  turn(P);
+  const out = hook(P);
+  lists(out, 'n1.ts', 'n2.ts');
+  assert.ok(out.reason.includes(`\nrepo: ${wt}\n`), out.reason);
+});
+
+test('a parent that never sent a turn start is asked from the subagent\'s turn start', () => {
+  const { main, wt } = makeWorktreeSetup();
+  turn({ cwd: main, sessionId: 'C' });
+  write(wt, 'n1.ts', lines(2));
+  write(wt, 'n2.ts', lines(2));
+  edited({ cwd: main, sessionId: 'C', tool_name: 'Edit', tool_input: { file_path: join(wt, 'n1.ts') } });
+  hook(sub(main, 'C', 'P'));
+  const out = hook({ cwd: main, sessionId: 'P' });
+  lists(out, 'n1.ts', 'n2.ts');
+  assert.ok(out.reason.includes(`\nrepo: ${wt}\n`), out.reason);
+});
+
+test('a hand-off that cannot be written does not cost the subagent its audit', () => {
+  const repo = makeHookRepo();
+  turn({ cwd: repo, sessionId: 'P' });
+  turn({ cwd: repo, sessionId: 'C' });
+  mkdirSync(join(stateOf(repo), `since-${sidHash('P')}`));
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  lists(hook(sub(repo, 'C', 'P')), 'n1.ts', 'n2.ts');
+  assert.equal(git(repo, 'status', '--porcelain'), '?? n1.ts\n?? n2.ts', 'the hook writes nothing in the working tree');
+});
