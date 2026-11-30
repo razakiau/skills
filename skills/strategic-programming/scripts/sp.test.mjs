@@ -1818,3 +1818,35 @@ test('a hand-off that cannot be written does not cost the subagent its audit', (
   lists(hook(sub(repo, 'C', 'P')), 'n1.ts', 'n2.ts');
   assert.equal(git(repo, 'status', '--porcelain'), '?? n1.ts\n?? n2.ts', 'the hook writes nothing in the working tree');
 });
+
+test('audit --base measures the whole branch from its merge base, whatever start recorded', () => {
+  const repo = makeRepo();
+  git(repo, 'checkout', '-q', '-b', 'feat');
+  write(repo, 'b.ts', lines(3));
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'one');
+  assert.equal(run(repo, ['start']).code, 0);
+  write(repo, 'c.ts', lines(3));
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'two');
+  assert.deepEqual(audit(repo).files.map((f) => f.path), ['c.ts']);
+  const r = run(repo, ['audit', '--json', '--base', 'main']);
+  assert.equal(r.code, 0, r.stderr);
+  const whole = JSON.parse(r.stdout);
+  assert.deepEqual(whole.files.map((f) => f.path), ['b.ts', 'c.ts']);
+  assert.equal(whole.base.kind, 'merge-base');
+  assert.equal(whole.base.ref, git(repo, 'rev-parse', 'main'));
+  assert.match(run(repo, ['audit', '--base', 'main']).stdout, /^base: merge-base [0-9a-f]{12}\n/);
+});
+
+test('audit --base with an unknown ref or no value exits 2', () => {
+  const repo = makeRepo();
+  const bad = run(repo, ['audit', '--base', 'nope']);
+  assert.equal(bad.code, 2);
+  assert.equal(bad.stderr, 'sp: unknown base nope\n');
+  assert.equal(bad.stdout, '');
+  const none = run(repo, ['audit', '--json', '--base']);
+  assert.equal(none.code, 2);
+  assert.match(none.stderr, /^usage: node sp\.mjs .*audit \[--json\] \[--dup\] \[--base <ref>\]/);
+  assert.match(run(repo, ['nothing']).stderr, /audit \[--json\] \[--dup\] \[--base <ref>\]/);
+});

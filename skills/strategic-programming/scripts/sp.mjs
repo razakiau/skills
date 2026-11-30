@@ -491,9 +491,8 @@ function measured(what, fn, fallback) {
 
 // The audit of the change since the base: the report object, why unlisted home is not
 // measured (null when it is), and the snapshot tree it measured. `tree` reuses a snapshot
-// the caller just took.
-function buildReport(paths, tree = codeSnapshot(paths)) {
-  const base = findBase(paths);
+// the caller just took; `base` replaces the recorded one.
+function buildReport(paths, tree = codeSnapshot(paths), base = findBase(paths)) {
   return reportOf(paths, base, tree, readDiff(paths.top, base.ref, tree));
 }
 
@@ -648,9 +647,22 @@ function dupLine(dup, why) {
   return `duplicates: ${dup.count} new (${shown.join('; ')}${dup.count > 5 ? '; …' : ''})`;
 }
 
+const USAGE = 'usage: node sp.mjs start | audit [--json] [--dup] [--base <ref>] | hook | turn | ask | asked | edited\n';
+
+// `--base <ref>` measures from the merge base of HEAD with <ref>, whatever `start` recorded:
+// the whole branch, when several agents each ran `start` in one worktree.
 function audit(args) {
+  const at = args.indexOf('--base');
+  const ref = at < 0 ? null : args[at + 1];
+  if (at >= 0 && (!ref || ref.startsWith('--'))) { process.stderr.write(USAGE); process.exitCode = 2; return; }
   const paths = needRepo();
-  const { report, unmeasured } = buildReport(paths);
+  let base;
+  if (ref) {
+    const mb = tryGit(['merge-base', 'HEAD', ref], { cwd: paths.top });
+    if (!mb) { process.stderr.write(`sp: unknown base ${ref}\n`); process.exitCode = 2; return; }
+    base = { ref: mb, kind: 'merge-base' };
+  }
+  const { report, unmeasured } = buildReport(paths, undefined, base);
   let why = null;
   if (args.includes('--dup')) {
     try { ({ duplicates: report.duplicates, why } = readDuplicates(paths, report)); }
@@ -1179,7 +1191,7 @@ try {
   // Sessions started under 1.4.0 still call `child` from SubagentStart until they end: accepted, does nothing.
   else if (cmd === 'child') { if (!process.stdin.isTTY) try { readFileSync(0); } catch { /* nothing to drain */ } }
   else {
-    process.stderr.write('usage: node sp.mjs start | audit [--json] [--dup] | hook | turn | ask | asked | edited\n');
+    process.stderr.write(USAGE);
     process.exitCode = 2;
   }
 } catch (err) {
