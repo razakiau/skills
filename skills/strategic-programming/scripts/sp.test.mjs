@@ -1670,14 +1670,16 @@ test('a subagent still writing when the parent\'s next turn starts: its later fi
   turn(P);
   turn({ cwd: repo, sessionId: 'C' });
   write(repo, 'n1.ts', lines(2));
-  hook(P);
+  const first = hook(P);
   turn(P);
   write(repo, 'n2.ts', lines(2));
   write(repo, 'n3.ts', lines(2));
   hook(sub(repo, 'C', 'P'));
   turn(P);
-  // n1.ts may be asked again: the subagent changed it before the parent's first audit.
-  lists(hook(P), 'n2.ts', 'n3.ts');
+  const out = hook(P);
+  lists(out, 'n2.ts', 'n3.ts');
+  const told = [first, out].filter((o) => o.reason && body(o).includes('A n1.ts +2 -0')).length;
+  assert.ok(told <= 1, `n1.ts told ${told} times`);
 });
 
 test('a parent that never saw the subagent\'s first file in a stop still gets it, from the older turn start', () => {
@@ -2061,4 +2063,170 @@ test('audit --dup --base=<ref> compares with the merge base', (t) => {
   assert.ok(r.stdout.includes('\nduplicates: none\n'), r.stdout);
   const args = readFileSync(env.FAKE_LOG, 'utf8').split('\n');
   assert.equal(args[args.indexOf('--baseline-from-ref') + 1], git(repo, 'rev-parse', 'main'));
+});
+
+// The files an audit lists: its `A`, `M` and `D` lines.
+const listed = (out) => (out.reason ? body(out).filter((l) => /^[AMD] /.test(l)).map((l) => l.split(' ')[1]) : []);
+
+test('three subagents in one worktree: the parent is asked about each file once', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  for (const c of ['C1', 'C2', 'C3']) turn({ cwd: repo, sessionId: c });
+  const asks = {};
+  for (const c of ['C1', 'C2', 'C3']) {
+    write(repo, `${c}a.ts`, lines(2));
+    write(repo, `${c}b.ts`, lines(2));
+    hook(sub(repo, c, 'P'));
+    turn(P);
+    for (const f of listed(hook(P))) asks[f] = (asks[f] ?? 0) + 1;
+  }
+  assert.deepEqual(asks, { 'C1a.ts': 1, 'C1b.ts': 1, 'C2a.ts': 1, 'C2b.ts': 1, 'C3a.ts': 1, 'C3b.ts': 1 });
+});
+
+test('a subagent that stops after the parent\'s audit hands up its files, not the parent\'s', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn({ cwd: repo, sessionId: 'C' });
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  turn(P);
+  write(repo, 'p1.ts', lines(2));
+  write(repo, 'p2.ts', lines(2));
+  assert.deepEqual(listed(hook(P)), ['p1.ts', 'p2.ts']);
+  hook(sub(repo, 'C', 'P'));
+  assert.deepEqual(listed(hook(P)), ['n1.ts', 'n2.ts']);
+});
+
+test('two staggered subagents: the second stop does not repeat the first one\'s files', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn({ cwd: repo, sessionId: 'C2' });
+  write(repo, 'm1.ts', lines(2));
+  write(repo, 'm2.ts', lines(2));
+  turn({ cwd: repo, sessionId: 'C1' });
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  hook(sub(repo, 'C1', 'P'));
+  turn(P);
+  assert.deepEqual(listed(hook(P)), ['n1.ts', 'n2.ts']);
+  write(repo, 'm3.ts', lines(2));
+  write(repo, 'm4.ts', lines(2));
+  hook(sub(repo, 'C2', 'P'));
+  turn(P);
+  assert.deepEqual(listed(hook(P)), ['m1.ts', 'm2.ts', 'm3.ts', 'm4.ts']);
+});
+
+test('a file a subagent changed after the parent was asked about it is asked again, the others not', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  turn({ cwd: repo, sessionId: 'C' });
+  write(repo, 'a.ts', lines(6));
+  write(repo, 'p1.ts', lines(2));
+  assert.deepEqual(listed(hook(P)), ['a.ts', 'p1.ts']);
+  write(repo, 'a.ts', lines(8));
+  write(repo, 'q.ts', lines(2));
+  hook(sub(repo, 'C', 'P'));
+  turn(P);
+  assert.deepEqual(listed(hook(P)), ['a.ts', 'q.ts']);
+});
+
+test('a file asked, then deleted by a subagent, is asked again; one asked as deleted is not', (t) => {
+  const gone = makeHookRepo({ 'a.ts': lines(5), 'b.ts': lines(5) });
+  cleanup(t, gone);
+  const P = { cwd: gone, sessionId: 'P' };
+  turn(P);
+  write(gone, 'a.ts', lines(6));
+  write(gone, 'b.ts', lines(6));
+  assert.deepEqual(listed(hook(P)), ['a.ts', 'b.ts']);
+  turn({ cwd: gone, sessionId: 'C' });
+  rmSync(join(gone, 'a.ts'));
+  rmSync(join(gone, 'b.ts'));
+  hook(sub(gone, 'C', 'P'));
+  turn(P);
+  const again = hook(P);
+  assert.deepEqual(listed(again), ['a.ts', 'b.ts']);
+  assert.ok(body(again).includes('D a.ts +0 -6'), again.reason);
+
+  const dead = makeHookRepo({ 'a.ts': lines(5), 'b.ts': lines(5) });
+  cleanup(t, dead);
+  const Q = { cwd: dead, sessionId: 'P' };
+  turn({ cwd: dead, sessionId: 'C' });
+  turn(Q);
+  rmSync(join(dead, 'a.ts'));
+  write(dead, 'p1.ts', lines(2));
+  assert.deepEqual(listed(hook(Q)), ['a.ts', 'p1.ts']);
+  hook(sub(dead, 'C', 'P'));
+  turn(Q);
+  assert.deepEqual(hook(Q), {}, 'the deleted file was asked as deleted');
+});
+
+test('a directory in the way of the hand-off file does not silence the parent\'s own audits', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  mkdirSync(join(stateOf(repo), `handed-${sidHash('P')}`));
+  full(repo);
+  lists(hook(P), 'a.ts', 'n6.ts');
+  turn(P);
+  full(repo, 8);
+  lists(hook(P), 'a.ts', 'n8.ts');
+});
+
+test('a leftover claim file named with this process\'s pid is folded, not overwritten', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  const from = git(repo, 'rev-parse', 'HEAD^{tree}');
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  write(repo, 'm1.ts', lines(2));
+  write(repo, 'm2.ts', lines(2));
+  turn(P);
+  const file = join(stateOf(repo), `handed-${sidHash('P')}`);
+  writeFileSync(file, `${JSON.stringify({ tree: from, paths: ['m1.ts', 'm2.ts'] })}\n`);
+  // The shell writes a leftover named with its own pid, which node keeps through exec.
+  const left = JSON.stringify({ tree: from, paths: ['n1.ts', 'n2.ts'] });
+  const r = spawnSync('sh', ['-c', `printf '%s\\n' '${left}' > "${file}.$$"; exec node "${SP}" hook`],
+    { cwd: tmpdir(), input: JSON.stringify(P), encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(listed(out), ['m1.ts', 'm2.ts', 'n1.ts', 'n2.ts']);
+});
+
+test('a hand-off of a file the parent was asked about counts only the lines since', (t) => {
+  const repo = makeHookRepo({ 'a.ts': lines(5), 'b.ts': lines(5) });
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  turn({ cwd: repo, sessionId: 'C' });
+  full(repo);
+  lists(hook(P), 'a.ts', 'n6.ts');
+  write(repo, 'a.ts', lines(9));
+  write(repo, 'b.ts', lines(6));
+  hook(sub(repo, 'C', 'P'));
+  turn(P);
+  const out = hook(P);
+  assert.deepEqual(listed(out), ['a.ts', 'b.ts']);
+  assert.ok(body(out).includes('M a.ts +3 -0'), out.reason);
+});
+
+test('the files past the cut of a long audit count as asked', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  turn({ cwd: repo, sessionId: 'C' });
+  for (let i = 0; i < 25; i++) write(repo, `n/f${String(i).padStart(2, '0')}.ts`, lines(2));
+  const first = hook(P);
+  assert.ok(body(first).includes('… and 5 more'), first.reason);
+  hook(sub(repo, 'C', 'P'));
+  turn(P);
+  assert.deepEqual(hook(P), {});
 });

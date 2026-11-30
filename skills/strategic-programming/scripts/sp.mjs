@@ -903,19 +903,51 @@ function sinceFile({ state }, payload) {
   return join(state, hash ? `since-${hash}` : 'since');
 }
 
-// `{ tree, paths, spoke }`: the tree the session's unreported change is measured from,
-// the paths its turns changed since then (null: no turn record, every path counts), and whether
-// the hook has spoken to it. null when the file is missing, unreadable, or its tree no longer exists.
+// `{ tree, paths, spoke, asked }`: the tree the session's unreported change is measured from,
+// the paths its turns changed since then (null: no turn record, every path counts), whether
+// the hook has spoken to it, and `asked`: each path the hook has listed to it, with the blob the
+// path had then (null: absent), kept for the session's lifetime. null when the file is missing,
+// unreadable, or its tree no longer exists.
 function readSince(paths, payload) {
   const rec = readJson(sinceFile(paths, payload));
   if (typeof rec?.tree !== 'string' || !/^[0-9a-f]{40,64}$/.test(rec.tree)) return null;
   if (rec.paths !== null && !Array.isArray(rec.paths)) return null;
   if (tryGit(['cat-file', '-e', `${rec.tree}^{tree}`], { cwd: paths.top }) === null) return null;
-  return { tree: rec.tree, paths: rec.paths, spoke: rec.spoke === true, ...(rec.handed === true ? { handed: true } : {}) };
+  const asked = {};
+  if (rec.asked && typeof rec.asked === 'object' && !Array.isArray(rec.asked)) {
+    for (const [p, b] of Object.entries(rec.asked)) if (b === null || typeof b === 'string') asked[p] = b;
+  }
+  return { tree: rec.tree, paths: rec.paths, spoke: rec.spoke === true, ...(rec.handed === true ? { handed: true } : {}), asked };
+}
+
+// The blob of each of `list` in `tree` (null: absent), in one git call.
+function blobsIn(top, tree, list) {
+  const want = new Set(list);
+  const out = new Map([...want].map((p) => [p, null]));
+  if (!want.size) return out;
+  // Past a thousand paths, the whole tree is cheaper than the arguments.
+  const args = want.size > 1000 ? [] : ['--', ...want];
+  const text = git(['ls-tree', '-r', '-z', '--full-tree', tree, ...args], { cwd: top });
+  for (const entry of text.split('\0')) {
+    const tab = entry.indexOf('\t');
+    const path = entry.slice(tab + 1);
+    if (tab > 0 && want.has(path)) out.set(path, entry.slice(0, tab).split(' ')[2]);
+  }
+  return out;
+}
+
+// The paths of `list` the hook already listed to the session with the content they have in
+// `tree`: they are not asked again.
+function askedSame(top, asked, tree, list) {
+  const known = [...new Set(list)].filter((p) => Object.hasOwn(asked ?? {}, p));
+  if (!known.length) return new Set();
+  const now = blobsIn(top, tree, known);
+  return new Set(known.filter((p) => asked[p] === now.get(p)));
 }
 
 // Through a temp file and a rename, so a reader never sees half a record.
-function writeSince(paths, payload, record) {
+function writeSince(paths, payload, { asked, ...rest }) {
+  const record = asked && Object.keys(asked).length ? { ...rest, asked } : rest;
   const file = sinceFile(paths, payload);
   const tmp = `${file}.${process.pid}.tmp`;
   try {
@@ -949,10 +981,23 @@ function handedFile({ state }, payload) {
 // before the claimed files go, so a pass killed in between folds the same entries again.
 // Returns the record, folded or as it was.
 function claimHanded(paths, payload, rec, turned) {
+  try { return foldHanded(paths, payload, rec, turned); } catch { return rec; }
+}
+
+// A claim name nothing has taken: the pid, the time and a counter.
+function claimName(file) {
+  for (let i = 0; ; i++) {
+    const name = `${file}.${process.pid}.${Date.now()}.${i}`;
+    if (!existsSync(name)) return name;
+  }
+}
+
+function foldHanded(paths, payload, rec, turned) {
   const file = handedFile(paths, payload);
   if (!file) return rec;
-  try { renameSync(file, `${file}.${process.pid}`); } catch { /* nothing waiting */ }
-  const claimed = readdirSync(paths.state).filter((f) => f.startsWith(`${basename(file)}.`)).map((f) => join(paths.state, f));
+  try { renameSync(file, claimName(file)); } catch { /* nothing waiting */ }
+  const claimed = readdirSync(paths.state).filter((f) => f.startsWith(`${basename(file)}.`)).map((f) => join(paths.state, f))
+    .filter((f) => { try { return statSync(f).isFile(); } catch { return false; } });
   if (!claimed.length) return rec;
   const entries = [];
   for (const f of claimed) {
@@ -968,22 +1013,25 @@ function claimHanded(paths, payload, rec, turned) {
     }
   }
   let next = rec;
-  if (entries.length) {
-    const handed = entries.flatMap((e) => e.paths);
+  const now = entries.length ? turned?.tree ?? codeSnapshot(paths) : null;
+  // A handed path the hook already listed to this session, with the same content now, is dropped.
+  const own = (turned?.files ?? []).map((f) => f.path);
+  const same = now ? askedSame(paths.top, rec?.asked, now, [...entries.flatMap((e) => e.paths), ...own]) : new Set();
+  const handed = entries.flatMap((e) => e.paths).filter((p) => !same.has(p));
+  if (handed.length) {
     const union = rec && rec.paths === null ? null : [...new Set([...(rec?.paths ?? []), ...handed])].sort();
-    const wanted = new Set([...(union ?? handed), ...(turned?.files ?? []).map((f) => f.path)]);
-    const now = turned?.tree ?? codeSnapshot(paths);
-    const own = rec?.tree ?? turned?.from ?? findBase(paths).ref;
-    let best = own;
+    const wanted = new Set([...(union ?? handed), ...own].filter((p) => !same.has(p)));
+    const mine = rec?.tree ?? turned?.from ?? findBase(paths).ref;
+    let best = mine;
     let most = -1;
     // A hand-off without a from-point of its own is measured from the base.
     let base;
     const from = (e) => e.tree ?? (base ??= findBase(paths).ref);
-    for (const tree of [own, ...entries.map(from)]) {
+    for (const tree of [mine, ...entries.map(from)]) {
       const n = [...(changedNames(paths.top, tree, now) ?? [])].filter((x) => wanted.has(x)).length;
       if (n > most) { best = tree; most = n; }
     }
-    next = { tree: best, paths: union, spoke: rec?.spoke ?? false, handed: true };
+    next = { tree: best, paths: union, spoke: rec?.spoke ?? false, handed: true, asked: rec?.asked ?? {} };
     writeSince(paths, payload, next);
   }
   for (const f of claimed) rmSync(f, { force: true });
@@ -1034,7 +1082,7 @@ function unreported(paths, payload, { strict = false, foldOnly = false } = {}) {
   const moved = new Set(delta.map((f) => f.path));
   const want = tracked && rec?.paths !== null
     ? [...new Set([...(rec?.paths ?? []), ...(turned?.files ?? []).map((f) => f.path).filter((p) => moved.has(p))])].sort() : null;
-  const next = { tree: since, paths: want, spoke: rec?.spoke ?? false, ...(handed ? { handed } : {}) };
+  const next = { tree: since, paths: want, spoke: rec?.spoke ?? false, ...(handed ? { handed } : {}), asked: rec?.asked ?? {} };
   // An untracked session gets a record only once the hook speaks to it.
   if ((tracked || rec) && JSON.stringify(next) !== JSON.stringify(rec)) writeSince(paths, payload, next);
   if (foldOnly || (turned && !turned.changed && !handed)) return null;
@@ -1042,8 +1090,10 @@ function unreported(paths, payload, { strict = false, foldOnly = false } = {}) {
   const inWhole = new Set(whole.map((f) => f.path));
   const branchOwn = base.kind === 'start' ? sinceMergeBase(paths.top, tree) : null;
   const wanted = want && new Set(want);
+  // A path the hook already listed to this session comes back only once its content changed.
+  const same = askedSame(paths.top, rec?.asked, tree, delta.map((f) => f.path));
   const files = delta.filter((f) => (!wanted || wanted.has(f.path)) && inWhole.has(f.path)
-    && (!branchOwn || branchOwn.has(f.path)));
+    && (!branchOwn || branchOwn.has(f.path)) && !same.has(f.path));
   if (!files.some((f) => !f.test)) {
     if (handed) settle(paths, payload, next);
     return null;
@@ -1141,7 +1191,9 @@ function auditTurn(payload, { strict = false, foldOnly = false } = {}) {
       ? ` For a Full change also run \`node "${SELF}" audit --dup\` in that repo.` : '');
   for (const { paths, u } of parts) {
     try {
-      writeSince(paths, payload, { tree: u.tree, paths: u.tracked ? [] : null, spoke: true });
+      // Every file of the audit counts as asked, also those past the cut.
+      const asked = { ...u.record.asked, ...Object.fromEntries(blobsIn(paths.top, u.tree, u.files.map((f) => f.path))) };
+      writeSince(paths, payload, { tree: u.tree, paths: u.tracked ? [] : null, spoke: true, asked });
     } catch { /* the audit is given again next turn */ }
   }
   return text;
