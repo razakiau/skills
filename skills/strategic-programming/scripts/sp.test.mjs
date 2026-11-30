@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, realpathSync, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -1670,16 +1670,14 @@ test('a subagent still writing when the parent\'s next turn starts: its later fi
   turn(P);
   turn({ cwd: repo, sessionId: 'C' });
   write(repo, 'n1.ts', lines(2));
-  const first = hook(P);
+  hook(P);
   turn(P);
   write(repo, 'n2.ts', lines(2));
   write(repo, 'n3.ts', lines(2));
   hook(sub(repo, 'C', 'P'));
   turn(P);
-  const out = hook(P);
-  lists(out, 'n2.ts', 'n3.ts');
-  const told = [first, out].filter((o) => o.reason && body(o).includes('A n1.ts +2 -0')).length;
-  assert.ok(told <= 1, `n1.ts told ${told} times`);
+  // n1.ts may be asked again: the subagent changed it before the parent's first audit.
+  lists(hook(P), 'n2.ts', 'n3.ts');
 });
 
 test('a parent that never saw the subagent\'s first file in a stop still gets it, from the older turn start', () => {
@@ -1812,7 +1810,7 @@ test('a hand-off that cannot be written does not cost the subagent its audit', (
   const repo = makeHookRepo();
   turn({ cwd: repo, sessionId: 'P' });
   turn({ cwd: repo, sessionId: 'C' });
-  mkdirSync(join(stateOf(repo), `since-${sidHash('P')}`));
+  mkdirSync(join(stateOf(repo), `handed-${sidHash('P')}`));
   write(repo, 'n1.ts', lines(2));
   write(repo, 'n2.ts', lines(2));
   lists(hook(sub(repo, 'C', 'P')), 'n1.ts', 'n2.ts');
@@ -1849,4 +1847,218 @@ test('audit --base with an unknown ref or no value exits 2', () => {
   assert.equal(none.code, 2);
   assert.match(none.stderr, /^usage: node sp\.mjs .*audit \[--json\] \[--dup\] \[--base <ref>\]/);
   assert.match(run(repo, ['nothing']).stderr, /audit \[--json\] \[--dup\] \[--base <ref>\]/);
+});
+
+// Removes the test's temp folders when it ends.
+const cleanup = (t, ...dirs) => t.after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+const handedFiles = (repo, id) => readdirSync(stateOf(repo)).filter((f) => f.startsWith(`handed-${sidHash(id)}`));
+
+test('two staggered subagents: the parent is asked about the first one\'s early files too', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn({ cwd: repo, sessionId: 'C2' });
+  write(repo, 'm1.ts', lines(2));
+  write(repo, 'm2.ts', lines(2));
+  turn({ cwd: repo, sessionId: 'C1' });
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  hook(sub(repo, 'C1', 'P'));
+  turn(P);
+  lists(hook(P), 'n1.ts', 'n2.ts');
+  write(repo, 'm3.ts', lines(2));
+  write(repo, 'm4.ts', lines(2));
+  hook(sub(repo, 'C2', 'P'));
+  turn(P);
+  lists(hook(P), 'm1.ts', 'm2.ts', 'm3.ts', 'm4.ts');
+});
+
+test('a subagent\'s files written before the parent\'s own audit are still asked', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn({ cwd: repo, sessionId: 'C' });
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  turn(P);
+  full(repo);
+  const own = hook(P);
+  lists(own, 'a.ts', 'n6.ts');
+  assert.ok(!own.reason.includes('n1.ts'), own.reason);
+  lists(hook(sub(repo, 'C', 'P')), 'n1.ts', 'n2.ts');
+  turn(P);
+  lists(hook(P), 'n1.ts', 'n2.ts');
+  assert.deepEqual(hook(P), {});
+});
+
+// Runs `sp.mjs <cmd>` without waiting, so two hook calls overlap.
+function callLater(cmd, payload) {
+  return new Promise((done, fail) => {
+    const p = spawn('node', [SP, cmd], { cwd: tmpdir() });
+    let out = '';
+    p.stdout.on('data', (d) => { out += d; });
+    p.on('error', fail);
+    p.on('close', (code) => (code === 0 ? done(JSON.parse(out)) : fail(new Error(`exit ${code}`))));
+    p.stdin.end(JSON.stringify(payload));
+  });
+}
+
+test('two subagent stops at the same instant both reach the parent', async (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  for (let i = 0; i < 20; i++) {
+    turn(P);
+    turn({ cwd: repo, sessionId: `A${i}` });
+    write(repo, `a${i}x.ts`, lines(2));
+    write(repo, `a${i}y.ts`, lines(2));
+    turn({ cwd: repo, sessionId: `B${i}` });
+    write(repo, `b${i}x.ts`, lines(2));
+    write(repo, `b${i}y.ts`, lines(2));
+    await Promise.all([callLater('hook', sub(repo, `A${i}`, 'P')), callLater('hook', sub(repo, `B${i}`, 'P'))]);
+    turn(P);
+    lists(hook(P), `a${i}x.ts`, `a${i}y.ts`, `b${i}x.ts`, `b${i}y.ts`);
+  }
+});
+
+test('a hand-off waits through the parent\'s answering stop', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn({ cwd: repo, sessionId: 'C' });
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  turn(P);
+  full(repo);
+  lists(hook(P), 'a.ts', 'n6.ts');
+  hook(sub(repo, 'C', 'P'));
+  assert.deepEqual(hook({ ...P, stop_hook_active: true }), {});
+  turn(P);
+  lists(hook(P), 'n1.ts', 'n2.ts');
+});
+
+test('a subagent\'s second stop hands nothing it was asked about, so the owner\'s later edits pass', (t) => {
+  const repo = makeHookRepo({ 'a.ts': lines(5), 'b.ts': lines(5) });
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  turn({ cwd: repo, sessionId: 'C' });
+  write(repo, 'a.ts', lines(6));
+  write(repo, 'b.ts', lines(6));
+  lists(hook(sub(repo, 'C', 'P')), 'a.ts', 'b.ts');
+  lists(hook(P), 'a.ts', 'b.ts');
+  assert.deepEqual(hook({ ...P, stop_hook_active: true }), {});
+  assert.deepEqual(hook({ ...sub(repo, 'C', 'P'), stop_hook_active: true }), {});
+  write(repo, 'a.ts', lines(9)); // the owner
+  write(repo, 'b.ts', lines(9));
+  turn(P);
+  assert.deepEqual(hook(P), {});
+});
+
+test('a claimed hand-off left by a pass that died is folded at the next stop', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  const from = git(repo, 'rev-parse', 'HEAD^{tree}');
+  turn(P);
+  assert.deepEqual(hook(P), {});
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  writeFileSync(join(stateOf(repo), `handed-${sidHash('P')}.99999`),
+    `${JSON.stringify({ tree: from, paths: ['n1.ts', 'n2.ts'] })}\nnot json\n`);
+  turn(P);
+  lists(hook(P), 'n1.ts', 'n2.ts');
+  assert.deepEqual(handedFiles(repo, 'P'), [], 'the claimed file is removed');
+  assert.deepEqual(hook(P), {});
+});
+
+test('a pending hand-off is asked at the ask_user gate', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn({ cwd: repo, sessionId: 'C' });
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  turn(P);
+  full(repo);
+  lists(hook(P), 'a.ts', 'n6.ts');
+  hook(sub(repo, 'C', 'P'));
+  turn(P);
+  const out = ask({ ...P, tool_name: 'ask_user' });
+  assert.equal(out.permissionDecision, 'deny', JSON.stringify(out));
+  for (const f of ['n1.ts', 'n2.ts']) assert.ok(body(out).includes(`A ${f} +2 -0`), `${f}\n${out.permissionDecisionReason}`);
+});
+
+test('a small hand-off stays silent, is not judged again, and carries over', (t) => {
+  // A subagent edits a.ts before the parent's turn starts; the parent's turn changes only a test.
+  const smallHandOff = () => {
+    const repo = makeHookRepo({ 'a.ts': lines(5), 'b.ts': lines(5) });
+    cleanup(t, repo);
+    const P = { cwd: repo, sessionId: 'P' };
+    turn({ cwd: repo, sessionId: 'C' });
+    write(repo, 'a.ts', lines(6));
+    turn(P);
+    write(repo, 'p.test.ts', lines(2, 't'));
+    assert.deepEqual(hook(P), {}, 'a turn that changed only tests');
+    assert.deepEqual(hook(sub(repo, 'C', 'P')), {}, 'a small change is not blocked');
+    turn(P);
+    assert.deepEqual(hook(P), {}, 'the handed change is small');
+    return { repo, P };
+  };
+  const one = smallHandOff();
+  turn(one.P);
+  assert.deepEqual(hook(one.P), {}, 'a stop that changes nothing');
+  turn(one.P);
+  write(one.repo, 'b.ts', lines(6));
+  lists(hook(one.P), 'a.ts', 'b.ts');
+
+  const two = smallHandOff();
+  write(two.repo, 'a.ts', `${lines(6)}export const z = 1;\n`); // the owner
+  turn(two.P);
+  assert.deepEqual(hook(two.P), {}, 'the hand-off is not judged again');
+});
+
+function makeTwoCommitBranch() {
+  const repo = makeRepo();
+  git(repo, 'checkout', '-q', '-b', 'feat');
+  write(repo, 'b.ts', lines(3));
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'one');
+  assert.equal(run(repo, ['start']).code, 0);
+  write(repo, 'c.ts', lines(3));
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'two');
+  return repo;
+}
+
+test('audit --base=<ref> measures like --base <ref>, and --base followed by a flag is a usage error', (t) => {
+  const repo = makeTwoCommitBranch();
+  cleanup(t, repo);
+  const eq = run(repo, ['audit', '--json', '--base=main']);
+  assert.equal(eq.code, 0, eq.stderr);
+  const spaced = JSON.parse(run(repo, ['audit', '--json', '--base', 'main']).stdout);
+  assert.deepEqual(JSON.parse(eq.stdout), spaced);
+  assert.deepEqual(spaced.files.map((f) => f.path), ['b.ts', 'c.ts']);
+  for (const args of [['--base', '--dup'], ['--base=', '--json'], ['--base', '--json']]) {
+    const r = run(repo, ['audit', ...args]);
+    assert.equal(r.code, 2, args.join(' '));
+    assert.match(r.stderr, /^usage: node sp\.mjs /, args.join(' '));
+    assert.equal(r.stdout, '');
+  }
+  const bad = run(repo, ['audit', '--base=nope']);
+  assert.equal(bad.code, 2);
+  assert.equal(bad.stderr, 'sp: unknown base nope\n');
+});
+
+test('audit --dup --base=<ref> compares with the merge base', (t) => {
+  const repo = makeTwoCommitBranch();
+  const { bin, env } = fakeNpx('report');
+  cleanup(t, repo, bin);
+  env.FAKE_REPORT = reportFile(bin, []);
+  const r = spawnSync(process.execPath, [SP, 'audit', '--dup', '--base=main'], { cwd: repo, encoding: 'utf8', env });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^base: merge-base /);
+  assert.ok(r.stdout.includes('\nduplicates: none\n'), r.stdout);
+  const args = readFileSync(env.FAKE_LOG, 'utf8').split('\n');
+  assert.equal(args[args.indexOf('--baseline-from-ref') + 1], git(repo, 'rev-parse', 'main'));
 });

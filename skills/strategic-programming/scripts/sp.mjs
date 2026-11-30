@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const CODE_EXT = new Set('ts tsx js jsx mjs cjs py go rs java kt swift rb php cs vue svelte'.split(' '));
@@ -652,9 +652,9 @@ const USAGE = 'usage: node sp.mjs start | audit [--json] [--dup] [--base <ref>] 
 // `--base <ref>` measures from the merge base of HEAD with <ref>, whatever `start` recorded:
 // the whole branch, when several agents each ran `start` in one worktree.
 function audit(args) {
-  const at = args.indexOf('--base');
-  const ref = at < 0 ? null : args[at + 1];
-  if (at >= 0 && (!ref || ref.startsWith('--'))) { process.stderr.write(USAGE); process.exitCode = 2; return; }
+  const at = args.findIndex((a) => a === '--base' || a.startsWith('--base='));
+  const ref = at < 0 ? null : args[at] === '--base' ? args[at + 1] : args[at].slice('--base='.length);
+  if (at >= 0 && (!ref || ref.startsWith('-'))) { process.stderr.write(USAGE); process.exitCode = 2; return; }
   const paths = needRepo();
   let base;
   if (ref) {
@@ -882,22 +882,15 @@ function asked() {
   });
 }
 
-// `{ tree, at }`: the session's turn-start snapshot and when it was taken; null without a usable one.
-function turnStart(paths, payload) {
-  const file = turnFile(paths, payload);
-  if (!file) return null;
-  let tree, at;
-  try { tree = readFileSync(file, 'utf8').trim(); at = statSync(file).mtimeMs; } catch { return null; }
-  if (!/^[0-9a-f]{40,64}$/.test(tree) || tryGit(['cat-file', '-e', `${tree}^{tree}`], { cwd: paths.top }) === null) return null;
-  return { tree, at };
-}
-
 // `{ changed, from, tree, files }`: the code files (vendored and generated left out) that differ
 // between the turn-start tree `from` and `tree` (the code snapshot now), and whether a non-test one
 // is among them; null when the session has no usable record.
 function turnChangedCode(paths, payload) {
-  const from = turnStart(paths, payload)?.tree;
-  if (!from) return null;
+  const file = turnFile(paths, payload);
+  if (!file) return null;
+  let from;
+  try { from = readFileSync(file, 'utf8').trim(); } catch { return null; }
+  if (!/^[0-9a-f]{40,64}$/.test(from) || tryGit(['cat-file', '-e', `${from}^{tree}`], { cwd: paths.top }) === null) return null;
   const tree = codeSnapshot(paths);
   const files = readDiff(paths.top, from, tree);
   return { changed: files.some((f) => !f.test), from, tree, files };
@@ -921,8 +914,80 @@ function readSince(paths, payload) {
   return { tree: rec.tree, paths: rec.paths, spoke: rec.spoke === true, ...(rec.handed === true ? { handed: true } : {}) };
 }
 
+// Through a temp file and a rename, so a reader never sees half a record.
 function writeSince(paths, payload, record) {
-  writeFileSync(sinceFile(paths, payload), `${JSON.stringify(record)}\n`);
+  const file = sinceFile(paths, payload);
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(record)}\n`);
+    renameSync(tmp, file);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+// The names of the code paths that differ between two trees; null when git cannot tell.
+function changedNames(top, from, to) {
+  const out = tryGit(['diff-tree', '-r', '-z', '--name-only', from, to, '--', ...CODE_SPECS], { cwd: top });
+  return out === null ? null : new Set(out.split('\0').filter(Boolean));
+}
+
+// A session's hand-offs from its subagents in one repo, one JSON line each:
+// `{ tree, paths }`, the subagent's from-point (or null) and the paths it hands up.
+function handedFile({ state }, payload) {
+  const hash = sessionHash(payload);
+  return hash ? join(state, `handed-${hash}`) : null;
+}
+
+// Claims the session's hand-offs (a rename, so a subagent stopping meanwhile starts a new file),
+// with any claimed file a pass that died left behind, and folds them into its since record:
+// the paths join, and the from-point is the candidate (the session's own first, then each
+// hand-off's, the base for one without) whose diff to now holds the most of the wanted paths,
+// a tie keeping the earlier.
+// That is the oldest point without a clock: it may ask again about a file a subagent changed
+// before the session's last audit, and never misses one. The record is written (`handed`)
+// before the claimed files go, so a pass killed in between folds the same entries again.
+// Returns the record, folded or as it was.
+function claimHanded(paths, payload, rec, turned) {
+  const file = handedFile(paths, payload);
+  if (!file) return rec;
+  try { renameSync(file, `${file}.${process.pid}`); } catch { /* nothing waiting */ }
+  const claimed = readdirSync(paths.state).filter((f) => f.startsWith(`${basename(file)}.`)).map((f) => join(paths.state, f));
+  if (!claimed.length) return rec;
+  const entries = [];
+  for (const f of claimed) {
+    let text = '';
+    try { text = readFileSync(f, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n')) {
+      let e;
+      try { e = JSON.parse(line); } catch { continue; }
+      if (!Array.isArray(e?.paths)) continue;
+      const tree = typeof e.tree === 'string' && /^[0-9a-f]{40,64}$/.test(e.tree)
+        && tryGit(['cat-file', '-e', `${e.tree}^{tree}`], { cwd: paths.top }) !== null ? e.tree : null;
+      entries.push({ tree, paths: e.paths.filter((x) => typeof x === 'string') });
+    }
+  }
+  let next = rec;
+  if (entries.length) {
+    const handed = entries.flatMap((e) => e.paths);
+    const union = rec && rec.paths === null ? null : [...new Set([...(rec?.paths ?? []), ...handed])].sort();
+    const wanted = new Set([...(union ?? handed), ...(turned?.files ?? []).map((f) => f.path)]);
+    const now = turned?.tree ?? codeSnapshot(paths);
+    const own = rec?.tree ?? turned?.from ?? findBase(paths).ref;
+    let best = own;
+    let most = -1;
+    // A hand-off without a from-point of its own is measured from the base.
+    let base;
+    const from = (e) => e.tree ?? (base ??= findBase(paths).ref);
+    for (const tree of [own, ...entries.map(from)]) {
+      const n = [...(changedNames(paths.top, tree, now) ?? [])].filter((x) => wanted.has(x)).length;
+      if (n > most) { best = tree; most = n; }
+    }
+    next = { tree: best, paths: union, spoke: rec?.spoke ?? false, handed: true };
+    writeSince(paths, payload, next);
+  }
+  for (const f of claimed) rmSync(f, { force: true });
+  return next;
 }
 
 // The code paths that differ between the merge base with the default branch and `tree`: what
@@ -935,9 +1000,7 @@ function sinceMergeBase(top, tree) {
   const name = ref.replace(/^refs\/heads\//, '').replace(/^refs\/remotes\/[^/]+\//, '');
   if (tryGit(['symbolic-ref', '-q', '--short', 'HEAD'], { cwd: top }) === name) return null;
   const mb = tryGit(['merge-base', 'HEAD', ref], { cwd: top });
-  if (!mb) return null;
-  const out = tryGit(['diff-tree', '-r', '-z', '--name-only', mb, tree, '--', ...CODE_SPECS], { cwd: top });
-  return out === null ? null : new Set(out.split('\0').filter(Boolean));
+  return mb ? changedNames(top, mb, tree) : null;
 }
 
 // The code this session changed in one repo since the hook last spoke to it (since its first
@@ -954,8 +1017,10 @@ function sinceMergeBase(top, tree) {
 // that differ from `since`.
 function unreported(paths, payload, { strict = false, foldOnly = false } = {}) {
   const turned = turnChangedCode(paths, payload);
-  const rec = readSince(paths, payload);
-  // `handed`: a subagent handed its change to this record; it is judged even if this turn changed nothing.
+  // A fold-only pass claims nothing: the hand-offs wait for the next real stop.
+  const rec = foldOnly ? readSince(paths, payload) : claimHanded(paths, payload, readSince(paths, payload), turned);
+  // `handed`: the record holds a subagent's change; it is judged even if this turn changed nothing,
+  // until the hook speaks or judges it Small.
   const handed = rec?.handed === true;
   if (!turned && !handed && (strict || !paths.own || foldOnly)) return null;
   if (turned && !turned.files.length && !handed) return null;
@@ -969,7 +1034,7 @@ function unreported(paths, payload, { strict = false, foldOnly = false } = {}) {
   const moved = new Set(delta.map((f) => f.path));
   const want = tracked && rec?.paths !== null
     ? [...new Set([...(rec?.paths ?? []), ...(turned?.files ?? []).map((f) => f.path).filter((p) => moved.has(p))])].sort() : null;
-  const next = { tree: since, paths: want, spoke: rec?.spoke ?? false, ...(handed && foldOnly ? { handed } : {}) };
+  const next = { tree: since, paths: want, spoke: rec?.spoke ?? false, ...(handed ? { handed } : {}) };
   // An untracked session gets a record only once the hook speaks to it.
   if ((tracked || rec) && JSON.stringify(next) !== JSON.stringify(rec)) writeSince(paths, payload, next);
   if (foldOnly || (turned && !turned.changed && !handed)) return null;
@@ -979,9 +1044,17 @@ function unreported(paths, payload, { strict = false, foldOnly = false } = {}) {
   const wanted = want && new Set(want);
   const files = delta.filter((f) => (!wanted || wanted.has(f.path)) && inWhole.has(f.path)
     && (!branchOwn || branchOwn.has(f.path)));
-  if (!files.some((f) => !f.test)) return null;
+  if (!files.some((f) => !f.test)) {
+    if (handed) settle(paths, payload, next);
+    return null;
+  }
   const label = rec?.spoke ? 'since the last audit' : tracked ? "this session's change" : 'change since the base';
-  return { since, tree, files, base, whole, label, tracked };
+  return { since, tree, files, base, whole, label, tracked, record: next };
+}
+
+// A judged hand-off: the record without `handed`, so it is not judged again every turn.
+function settle(paths, payload, { handed, ...record }) {
+  writeSince(paths, payload, record);
 }
 
 const fileLine = (f) => `${f.status} ${f.path} +${f.added} -${f.removed}`;
@@ -1052,7 +1125,10 @@ function auditTurn(payload, { strict = false, foldOnly = false } = {}) {
     const u = unreported(paths, payload, { strict, foldOnly });
     if (!u) continue;
     const built = reportOf(paths, { ref: u.since, kind: 'since' }, u.tree, u.files, { cap: true });
-    if (built.report.size === 'small') continue;
+    if (built.report.size === 'small') {
+      if (u.record.handed) try { settle(paths, payload, u.record); } catch { /* judged again next stop */ }
+      continue;
+    }
     parts.push({ paths, built, u });
   }
   if (!parts.length) return null;
@@ -1071,23 +1147,33 @@ function auditTurn(payload, { strict = false, foldOnly = false } = {}) {
   return text;
 }
 
-// The code paths a session has to answer for in one repo, unreported: what it was handed and
-// its turn changed, or without a turn record (own repo only) all it changed since its record or
-// the base. null when there is nothing to hand.
-function pendingPaths(paths, payload) {
-  const rec = readSince(paths, payload);
+// A subagent's hand-off in one repo: `{ tree, paths }`, its from-point (its since record's tree,
+// else its turn start, else null) and its unreported paths: with a record, the record's paths
+// and the turn paths that still differ from its tree, so a second stop hands nothing already
+// audited; without one, its turn's paths, or (own repo, no turn record) all since the base.
+// Its own hand-offs are claimed first, so a grandchild's files go up with it. null: nothing to hand.
+function handOff(paths, payload) {
   const turned = turnChangedCode(paths, payload);
-  if (!turned && !paths.own) return rec?.paths ?? null;
-  const files = turned ? turned.files : readDiff(paths.top, rec?.tree ?? findBase(paths).ref, codeSnapshot(paths));
-  return [...new Set([...(rec?.paths ?? []), ...files.map((f) => f.path)])];
+  const rec = claimHanded(paths, payload, readSince(paths, payload), turned);
+  let tree = null;
+  let mine;
+  if (rec) {
+    tree = rec.tree;
+    const moved = changedNames(paths.top, rec.tree, turned?.tree ?? codeSnapshot(paths)) ?? new Set();
+    mine = rec.paths === null ? [...moved] : [...rec.paths, ...(turned?.files ?? []).map((f) => f.path).filter((p) => moved.has(p))];
+  } else if (turned) {
+    tree = turned.from;
+    mine = turned.files.map((f) => f.path);
+  } else if (paths.own) {
+    mine = readDiff(paths.top, findBase(paths).ref, codeSnapshot(paths)).map((f) => f.path);
+  }
+  return mine?.length ? { tree, paths: [...new Set(mine)].sort() } : null;
 }
 
-// A subagent's stop (its parent id set and not its own): in each repo it judged, its unreported
-// paths join the parent's since record, and the repo joins the parent's edited record, so the
-// parent's next stop is asked about them, also when the subagent wrote between the parent's turns.
-// A record without a tree takes the older turn start of the two: from before the subagent's first
-// edit and the parent's own edits of its open turn. Runs before the subagent's own audit, which
-// resets the subagent's record.
+// A subagent's stop (its parent id set and not its own): in each repo it judged, its hand-off is
+// appended to the parent's hand-off file, which the parent claims at its own next stop, and the
+// repo joins the parent's edited record. The subagent never touches the parent's since record.
+// Runs before the subagent's own audit, which resets the subagent's record.
 function handUp(payload) {
   const parentId = [payload.parentAgentId, payload.parent_agent_id].find((v) => typeof v === 'string' && v);
   const parent = { cwd: payload.cwd, sessionId: parentId };
@@ -1096,17 +1182,9 @@ function handUp(payload) {
   const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
   const own = repoPaths(cwd, { mkdir: false });
   for (const paths of hookRepos(payload)) {
-    const mine = pendingPaths(paths, payload);
-    if (!mine?.length) continue;
-    const rec = readSince(paths, parent);
-    let tree = rec?.tree;
-    if (!tree) {
-      const starts = [turnStart(paths, parent), turnStart(paths, payload)].filter(Boolean);
-      tree = starts.sort((a, b) => a.at - b.at)[0]?.tree;
-    }
-    if (!tree) continue;
-    const want = rec && rec.paths === null ? null : [...new Set([...(rec?.paths ?? []), ...mine])].sort();
-    writeSince(paths, parent, { tree, paths: want, spoke: rec?.spoke ?? false, handed: true });
+    const entry = handOff(paths, payload);
+    if (!entry) continue;
+    appendFileSync(handedFile(paths, parent), `${JSON.stringify(entry)}\n`);
     // A parent without an edited record judged its own repo: it keeps it.
     const file = editedFile(own, parent);
     const known = editedTops(own, parent);
