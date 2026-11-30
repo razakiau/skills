@@ -2230,3 +2230,45 @@ test('the files past the cut of a long audit count as asked', (t) => {
   turn(P);
   assert.deepEqual(hook(P), {});
 });
+
+test('a file named like pathspec magic is asked again once it changed', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  write(repo, ':(top)x.ts', lines(2));
+  write(repo, 'b2.ts', lines(2));
+  assert.deepEqual(listed(hook(P)), [':(top)x.ts', 'b2.ts']);
+  const rec = JSON.parse(readFileSync(join(stateOf(repo), `since-${sidHash('P')}`), 'utf8'));
+  assert.match(rec.asked[':(top)x.ts'] ?? 'null', /^[0-9a-f]{40,64}$/);
+  turn(P);
+  write(repo, ':(top)x.ts', lines(4));
+  write(repo, 'c2.ts', lines(2));
+  assert.deepEqual(listed(hook(P)), [':(top)x.ts', 'c2.ts']);
+});
+
+test('a file named like an exclude pathspec does not make the audit come back', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  const P = { cwd: repo, sessionId: 'P' };
+  turn(P);
+  write(repo, ':!y.ts', lines(2));
+  write(repo, 'z.ts', lines(2));
+  assert.deepEqual(listed(hook(P)), [':!y.ts', 'z.ts']);
+  assert.deepEqual(hook(P), {}, 'the record moved on');
+});
+
+test('a claim that fails does not cost the parent its own audit', (t) => {
+  const repo = makeHookRepo();
+  cleanup(t, repo);
+  // No turn record: the parent is judged from the base and its record is written only once it is
+  // audited, so the only write that fails is the fold's, into a since record that is a directory.
+  const P = { cwd: repo, sessionId: 'P' };
+  turn({ cwd: repo, sessionId: 'other' });
+  mkdirSync(join(stateOf(repo), `since-${sidHash('P')}`));
+  writeFileSync(join(stateOf(repo), `handed-${sidHash('P')}.1.1.0`),
+    `${JSON.stringify({ tree: git(repo, 'rev-parse', 'HEAD^{tree}'), paths: ['n1.ts'] })}\n`);
+  write(repo, 'n1.ts', lines(2));
+  write(repo, 'n2.ts', lines(2));
+  lists(hook(P), 'n1.ts', 'n2.ts');
+});

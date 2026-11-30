@@ -927,7 +927,8 @@ function blobsIn(top, tree, list) {
   if (!want.size) return out;
   // Past a thousand paths, the whole tree is cheaper than the arguments.
   const args = want.size > 1000 ? [] : ['--', ...want];
-  const text = git(['ls-tree', '-r', '-z', '--full-tree', tree, ...args], { cwd: top });
+  // Literal: a file named `:(top)x.ts` or `:!y.ts` is a name here, not pathspec magic.
+  const text = git(['--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', tree, ...args], { cwd: top });
   for (const entry of text.split('\0')) {
     const tab = entry.indexOf('\t');
     const path = entry.slice(tab + 1);
