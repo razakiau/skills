@@ -1228,6 +1228,60 @@ test('edited records the repo of each edit tool payload shape, and ignores other
   assert.deepEqual(edited('not json'), {});
 });
 
+// A new worktree on a new branch at the head of a parent branch (an open pull request) whose
+// committed code main lacks; main is origin/HEAD and `start` was never run.
+function makeStackedWorktree() {
+  const repo = makeHookRepo();
+  git(repo, 'update-ref', 'refs/remotes/origin/main', 'main');
+  git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  git(repo, 'checkout', '-q', '-b', 'parent');
+  for (let i = 0; i < 3; i++) write(repo, `src/p${i}.ts`, lines(40, `p${i}`));
+  write(repo, 'src/p0.test.ts', lines(30, 't'));
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'parent work');
+  git(repo, 'checkout', '-q', 'main');
+  const wt = realpathSync(mkdtempSync(join(tmpdir(), 'sp-stacked-')));
+  rmSync(wt, { recursive: true });
+  git(repo, 'worktree', 'add', '-q', '-b', 'child', wt, 'parent');
+  return { repo, wt };
+}
+
+test('a session that only read in a stacked worktree is handed no audit of the parent branch', () => {
+  const { wt } = makeStackedWorktree();
+  const out = realpathSync(mkdtempSync(join(tmpdir(), 'sp-session-state-')));
+  const s = { cwd: wt, sessionId: 'chat-b' };
+  const bash = (command) => edited({ ...s, toolName: 'bash', toolArgs: JSON.stringify({ command }) });
+  for (const c of ['git log --oneline -5', 'git branch --show-current', 'ls src', 'grep -rn p0 src',
+    'sed -n 1,5p src/p0.ts', 'cat src/p1.ts', 'wc -l src/p2.ts']) bash(c);
+  edited({ ...s, toolName: 'view', toolArgs: JSON.stringify({ path: join(wt, 'src/p0.ts') }) });
+  edited({ ...s, toolName: 'skill', toolArgs: JSON.stringify({ skill: 'x' }) });
+  edited({ ...s, toolName: 'sql', toolArgs: JSON.stringify({ query: 'select 1' }) });
+  bash(`F=${out}/files; mkdir -p $F`);
+  bash(`jq -r .content /tmp/x.txt > $F/spk-1792-design.md`);
+  bash(`node ${out}/zs.mjs run start spk-1793`);
+  assert.equal(git(wt, 'status', '--porcelain'), '', 'the session changed nothing in the worktree');
+  assert.deepEqual(ask({ ...s, toolName: 'ask_user' }), {});
+  assert.deepEqual(hook(s), {}, 'the parent branch\'s committed code is not this session\'s');
+  full(wt);
+  bash('sed -i s/a/b/ a.ts');
+  const later = hook(s);
+  assert.equal(later.decision, 'block', 'what the session writes later is still asked');
+  assert.ok(later.reason.startsWith('strategic-programming audit (see the strategic-programming skill):\nthis session\'s change: '), later.reason);
+  assert.ok(!later.reason.includes('src/p0.ts'), later.reason);
+});
+
+test('a session whose first tool call wrote in a repo is still measured from the base there', () => {
+  const { wt } = makeStackedWorktree();
+  const s = { cwd: wt, sessionId: 'chat-c' };
+  full(wt);
+  edited({ ...s, toolName: 'edit', toolArgs: JSON.stringify({ path: join(wt, 'a.ts') }) });
+  edited({ ...s, toolName: 'bash', toolArgs: JSON.stringify({ command: 'git status' }) });
+  const out = hook(s);
+  assert.equal(out.decision, 'block');
+  assert.match(out.reason, /^change since the base: /m, 'no turn start: nothing it wrote is lost');
+  assert.match(out.reason, /\nM a\.ts \+1 -0\n/);
+});
+
 test('vendored paths are not measured, and a huge diff gets a one-line note in the hook', () => {
   const repo = makeHookRepo();
   write(repo, 'apps/x/node_modules.root-owned-2026-10-30/pkg/index.js', lines(30));

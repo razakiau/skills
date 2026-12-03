@@ -842,6 +842,17 @@ function shellTops(command, tops) {
   return out;
 }
 
+// A session whose turn start never came (it never sent UserPromptSubmit) would be measured from
+// the base, the whole branch: a new worktree on a pull request's branch hands it all that
+// branch's code. Its first tool call that writes nothing in a repo starts its turn there instead.
+// A repo it already wrote in gets none, so what it wrote is still measured, from the base.
+function recordFirstSight(payload, written) {
+  for (const paths of hookRepos(payload, { all: true })) {
+    const file = turnFile(paths, payload);
+    if (file && !written.includes(paths.top) && !existsSync(file)) writeFileSync(file, `${codeSnapshot(paths)}\n`);
+  }
+}
+
 // PostToolUse on a file edit: records the edited repo tops for the session. Prints {}.
 function edited() {
   silently(() => {
@@ -866,6 +877,7 @@ function edited() {
       if (!tops.length && WRITES.test(command)) tops = [own.top];
     }
     const known = editedTops(own, payload) ?? [];
+    recordFirstSight(payload, [...known, ...tops]);
     const fresh = [...new Set(tops.filter(Boolean))].filter((t) => !known.includes(t));
     if (!fresh.length) return null;
     mkdirSync(dirname(file), { recursive: true });
