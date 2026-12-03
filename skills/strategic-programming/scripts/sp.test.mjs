@@ -1246,10 +1246,13 @@ function makeStackedWorktree() {
   return { repo, wt };
 }
 
-test('a session that only read in a stacked worktree is handed no audit of the parent branch', () => {
+const sessionStart = (payload) => call('session', payload);
+
+test('a session that only read in a stacked worktree is not asked about the branch it started on', () => {
   const { wt } = makeStackedWorktree();
   const out = realpathSync(mkdtempSync(join(tmpdir(), 'sp-session-state-')));
   const s = { cwd: wt, sessionId: 'chat-b' };
+  assert.deepEqual(sessionStart({ ...s, source: 'new', initialPrompt: 'go', timestamp: Date.now() }), {});
   const bash = (command) => edited({ ...s, toolName: 'bash', toolArgs: JSON.stringify({ command }) });
   for (const c of ['git log --oneline -5', 'git branch --show-current', 'ls src', 'grep -rn p0 src',
     'sed -n 1,5p src/p0.ts', 'cat src/p1.ts', 'wc -l src/p2.ts']) bash(c);
@@ -1269,8 +1272,6 @@ test('a session that only read in a stacked worktree is handed no audit of the p
   assert.ok(later.reason.startsWith('strategic-programming audit (see the strategic-programming skill):\nthis session\'s change: '), later.reason);
   assert.ok(!later.reason.includes('src/p0.ts'), later.reason);
 });
-
-const sessionStart = (payload) => call('session', payload);
 
 test('a session whose first tool call writes after SessionStart is asked about what it wrote only', () => {
   const { wt } = makeStackedWorktree();
@@ -1305,16 +1306,33 @@ test('the plugin runs sp.mjs session at SessionStart', () => {
   assert.ok(commands.some((c) => /strategic-programming\/scripts\/sp\.mjs" session$/.test(c)), commands.join('\n'));
 });
 
-test('a session whose first tool call wrote in a repo is still measured from the base there', () => {
-  const { wt } = makeStackedWorktree();
-  const s = { cwd: wt, sessionId: 'chat-c' };
-  full(wt);
-  edited({ ...s, toolName: 'edit', toolArgs: JSON.stringify({ path: join(wt, 'a.ts') }) });
-  edited({ ...s, toolName: 'bash', toolArgs: JSON.stringify({ command: 'git status' }) });
+test('without SessionStart, a first shell call that writes code unseen is still asked at Stop', () => {
+  const repo = makeHookRepo();
+  const s = { cwd: repo, sessionId: 'gen' };
+  write(repo, 'src/gen.ts', lines(4));
+  edited({ ...s, toolName: 'bash', toolArgs: JSON.stringify({ command: 'node gen.mjs' }) });
   const out = hook(s);
   assert.equal(out.decision, 'block');
-  assert.match(out.reason, /^change since the base: /m, 'no turn start: nothing it wrote is lost');
-  assert.match(out.reason, /\nM a\.ts \+1 -0\n/);
+  assert.match(out.reason, /\nA src\/gen\.ts \+4 -0\n/);
+});
+
+test('a resumed session that already wrote in a repo gets no turn start there from SessionStart', () => {
+  const repo = makeHookRepo();
+  const s = { cwd: repo, session_id: 'resumed' };
+  full(repo);
+  edited({ ...s, tool_name: 'Edit', tool_input: { file_path: join(repo, 'a.ts') } });
+  assert.deepEqual(sessionStart({ ...s, source: 'resume' }), {});
+  assert.ok(!existsSync(join(stateOf(repo), `turn-${sidHash('resumed')}`)), readdirSync(stateOf(repo)).join());
+  assert.equal(hook(s).decision, 'block', 'its writes are still measured, from the base');
+});
+
+test('session outside a repo, or in a repo without a code map, prints {} and writes no state', () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sp-norepo-')));
+  assert.deepEqual(sessionStart({ cwd: dir, sessionId: 'x', source: 'new' }), {});
+  assert.deepEqual(readdirSync(dir), []);
+  const repo = makeRepo();
+  assert.deepEqual(sessionStart({ cwd: repo, sessionId: 'x', source: 'new' }), {});
+  assert.ok(!existsSync(join(repo, '.git', 'strategic-programming')));
 });
 
 test('vendored paths are not measured, and a huge diff gets a one-line note in the hook', () => {

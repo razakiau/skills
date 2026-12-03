@@ -842,19 +842,6 @@ function shellTops(command, tops) {
   return out;
 }
 
-// A session without a turn start would be measured from the base, the whole branch: a new
-// worktree on a pull request's branch hands it all that branch's code. Copilot CLI has not run
-// plugin hooks on a session's first prompt since 29 Nov 2026, so its first turn has none.
-// SessionStart gives one; a harness that sends no SessionStart gets one at the session's first
-// tool call that writes nothing in that repo. A repo it already wrote in gets none, so what it
-// wrote is still measured, from the base. An existing turn start is never replaced.
-function recordFirstSight(payload, written = []) {
-  for (const paths of hookRepos(payload, { all: true })) {
-    const file = turnFile(paths, payload);
-    if (file && !written.includes(paths.top) && !existsSync(file)) writeFileSync(file, `${codeSnapshot(paths)}\n`);
-  }
-}
-
 // PostToolUse on a file edit: records the edited repo tops for the session. Prints {}.
 function edited() {
   silently(() => {
@@ -879,7 +866,6 @@ function edited() {
       if (!tops.length && WRITES.test(command)) tops = [own.top];
     }
     const known = editedTops(own, payload) ?? [];
-    recordFirstSight(payload, [...known, ...tops]);
     const fresh = [...new Set(tops.filter(Boolean))].filter((t) => !known.includes(t));
     if (!fresh.length) return null;
     mkdirSync(dirname(file), { recursive: true });
@@ -888,11 +874,21 @@ function edited() {
   });
 }
 
-// SessionStart (new, resume or compact): the session's first turn start, if it has none. Prints {}.
+// SessionStart: the session's first turn start. Seen in three sessions on one machine since
+// 29 Nov 2026: Copilot CLI did not run the plugin's UserPromptSubmit hook for a session's first
+// prompt (cause unknown), so the first turn had no turn start and was measured from the base, the
+// whole branch. An existing turn start is never replaced, and a repo the session already wrote in
+// (a resume) gets none: a snapshot now would hold its writes. Prints {}.
 function session() {
   silently(() => {
     const payload = readPayload();
-    if (payload) recordFirstSight(payload);
+    if (!payload) return;
+    const own = repoPaths(typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd(), { mkdir: false });
+    const written = own ? editedTops(own, payload) ?? [] : [];
+    for (const paths of hookRepos(payload, { all: true })) {
+      const file = turnFile(paths, payload);
+      if (file && !written.includes(paths.top) && !existsSync(file)) writeFileSync(file, `${codeSnapshot(paths)}\n`);
+    }
   });
 }
 

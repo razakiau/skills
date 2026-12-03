@@ -1698,7 +1698,7 @@ test('hooks.json is valid JSON, keeps the strategic-programming hooks and carrie
   for (const [event, verb] of [['UserPromptSubmit', 'turn'], ['PreToolUse', 'ask'], ['PostToolUse', 'asked'], ['PostToolUse', 'edited'], ['Stop', 'hook']]) {
     assert.ok(commands(event).includes(sp(verb)), `${event} ${verb}`);
   }
-  assert.deepEqual(hooks.SessionStart, [{ hooks: [{ type: 'command', command: fd('hook'), timeout: 10 }] }]);
+  assert.deepEqual(hooks.SessionStart, [{ hooks: [{ type: 'command', command: fd('hook'), timeout: 10 }, { type: 'command', command: sp('session'), timeout: 10 }] }]);
   const gate = hooks.PreToolUse.find((m) => m.hooks.some((h) => h.command === fd('commit-hook')));
   assert.deepEqual(gate, { matcher: 'bash|Bash|run_in_terminal|powershell|shell', hooks: [{ type: 'command', command: fd('commit-hook'), timeout: 30 }] });
 });
