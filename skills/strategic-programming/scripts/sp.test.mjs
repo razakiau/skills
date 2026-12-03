@@ -1228,6 +1228,128 @@ test('edited records the repo of each edit tool payload shape, and ignores other
   assert.deepEqual(edited('not json'), {});
 });
 
+// A new worktree on a new branch at the head of a parent branch (an open pull request) whose
+// committed code main lacks; main is origin/HEAD and `start` was never run.
+function makeStackedWorktree() {
+  const repo = makeHookRepo();
+  git(repo, 'update-ref', 'refs/remotes/origin/main', 'main');
+  git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  git(repo, 'checkout', '-q', '-b', 'parent');
+  for (let i = 0; i < 3; i++) write(repo, `src/p${i}.ts`, lines(40, `p${i}`));
+  write(repo, 'src/p0.test.ts', lines(30, 't'));
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'parent work');
+  git(repo, 'checkout', '-q', 'main');
+  const wt = realpathSync(mkdtempSync(join(tmpdir(), 'sp-stacked-')));
+  rmSync(wt, { recursive: true });
+  git(repo, 'worktree', 'add', '-q', '-b', 'child', wt, 'parent');
+  return { repo, wt };
+}
+
+const sessionStart = (payload) => call('session', payload);
+
+test('a session that only read in a stacked worktree is not asked about the branch it started on', () => {
+  const { wt } = makeStackedWorktree();
+  const out = realpathSync(mkdtempSync(join(tmpdir(), 'sp-session-state-')));
+  const s = { cwd: wt, sessionId: 'chat-b' };
+  assert.deepEqual(sessionStart({ ...s, source: 'new', initialPrompt: 'go', timestamp: Date.now() }), {});
+  const bash = (command) => edited({ ...s, toolName: 'bash', toolArgs: JSON.stringify({ command }) });
+  for (const c of ['git log --oneline -5', 'git branch --show-current', 'ls src', 'grep -rn p0 src',
+    'sed -n 1,5p src/p0.ts', 'cat src/p1.ts', 'wc -l src/p2.ts']) bash(c);
+  edited({ ...s, toolName: 'view', toolArgs: JSON.stringify({ path: join(wt, 'src/p0.ts') }) });
+  edited({ ...s, toolName: 'skill', toolArgs: JSON.stringify({ skill: 'x' }) });
+  edited({ ...s, toolName: 'sql', toolArgs: JSON.stringify({ query: 'select 1' }) });
+  bash(`F=${out}/files; mkdir -p $F`);
+  bash(`jq -r .content /tmp/x.txt > $F/spk-1792-design.md`);
+  bash(`node ${out}/zs.mjs run start spk-1793`);
+  assert.equal(git(wt, 'status', '--porcelain'), '', 'the session changed nothing in the worktree');
+  assert.deepEqual(ask({ ...s, toolName: 'ask_user' }), {});
+  assert.deepEqual(hook(s), {}, 'the parent branch\'s committed code is not this session\'s');
+  full(wt);
+  bash('sed -i s/a/b/ a.ts');
+  const later = hook(s);
+  assert.equal(later.decision, 'block', 'what the session writes later is still asked');
+  assert.ok(later.reason.startsWith('strategic-programming audit (see the strategic-programming skill):\nthis session\'s change: '), later.reason);
+  assert.ok(!later.reason.includes('src/p0.ts'), later.reason);
+});
+
+test('a session whose first tool call writes after SessionStart is asked about what it wrote only', () => {
+  const { wt } = makeStackedWorktree();
+  const s = { cwd: wt, sessionId: 'chat-d' };
+  assert.deepEqual(sessionStart({ ...s, source: 'new', initialPrompt: 'go', timestamp: Date.now() }), {});
+  full(wt);
+  edited({ ...s, toolName: 'edit', toolArgs: JSON.stringify({ path: join(wt, 'a.ts') }) });
+  const out = hook(s);
+  assert.equal(out.decision, 'block');
+  assert.ok(out.reason.startsWith('strategic-programming audit (see the strategic-programming skill):\nthis session\'s change: '), out.reason);
+  assert.match(out.reason, /\nM a\.ts \+1 -0\n/);
+  assert.ok(!out.reason.includes('src/p'), out.reason);
+});
+
+test('a SessionStart with a turn record already there leaves it byte for byte', () => {
+  const repo = makeHookRepo();
+  const s = { cwd: repo, session_id: 's1' };
+  turn(s);
+  const file = join(stateOf(repo), `turn-${sidHash('s1')}`);
+  const before = readFileSync(file);
+  full(repo);
+  for (const source of ['resume', 'compact', 'new']) assert.deepEqual(sessionStart({ ...s, source }), {});
+  assert.deepEqual(readFileSync(file), before);
+  assert.equal(hook(s).decision, 'block', 'the edits since the turn start still count');
+  assert.deepEqual(sessionStart({ cwd: repo, source: 'new' }), {}, 'no session id: nothing');
+  assert.deepEqual(sessionStart('not json'), {});
+});
+
+test('the plugin runs sp.mjs session at SessionStart', () => {
+  const hooks = JSON.parse(readFileSync(join(dirname(SP), '..', '..', '..', 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const commands = hooks.SessionStart.flatMap((e) => e.hooks.map((h) => h.command));
+  assert.ok(commands.some((c) => /strategic-programming\/scripts\/sp\.mjs" session$/.test(c)), commands.join('\n'));
+});
+
+test('without SessionStart, a first shell call that writes code unseen is still asked at Stop', () => {
+  const repo = makeHookRepo();
+  const s = { cwd: repo, sessionId: 'gen' };
+  write(repo, 'src/gen.ts', lines(4));
+  edited({ ...s, toolName: 'bash', toolArgs: JSON.stringify({ command: 'node gen.mjs' }) });
+  const out = hook(s);
+  assert.equal(out.decision, 'block');
+  assert.match(out.reason, /\nA src\/gen\.ts \+4 -0\n/);
+});
+
+test('a session start that comes after the session wrote in a repo gives no turn start there', () => {
+  const repo = makeHookRepo();
+  const s = { cwd: repo, session_id: 'late' };
+  full(repo);
+  edited({ ...s, tool_name: 'Edit', tool_input: { file_path: join(repo, 'a.ts') } });
+  assert.deepEqual(sessionStart({ ...s, source: 'new' }), {});
+  assert.ok(!existsSync(join(stateOf(repo), `turn-${sidHash('late')}`)));
+  assert.equal(hook(s).decision, 'block', 'its writes are still measured, from the base');
+});
+
+test('only a fresh session start gives a turn start: a resume or a compact can follow an unseen write', () => {
+  const repo = makeHookRepo();
+  const s = { cwd: repo, sessionId: 'mid' };
+  write(repo, 'src/gen.ts', lines(4));
+  edited({ ...s, toolName: 'bash', toolArgs: JSON.stringify({ command: 'node gen.mjs' }) });
+  for (const source of ['resume', 'compact', 'clear', undefined]) assert.deepEqual(sessionStart({ ...s, source }), {});
+  assert.ok(!existsSync(join(stateOf(repo), `turn-${sidHash('mid')}`)));
+  const out = hook(s);
+  assert.equal(out.decision, 'block');
+  assert.match(out.reason, /\nA src\/gen\.ts \+4 -0\n/);
+  const other = makeHookRepo();
+  assert.deepEqual(sessionStart({ cwd: other, session_id: 'cc', source: 'startup' }), {});
+  assert.ok(existsSync(join(stateOf(other), `turn-${sidHash('cc')}`)), 'Claude Code names a fresh start "startup"');
+});
+
+test('session outside a repo, or in a repo without a code map, prints {} and writes no state', () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sp-norepo-')));
+  assert.deepEqual(sessionStart({ cwd: dir, sessionId: 'x', source: 'new' }), {});
+  assert.deepEqual(readdirSync(dir), []);
+  const repo = makeRepo();
+  assert.deepEqual(sessionStart({ cwd: repo, sessionId: 'x', source: 'new' }), {});
+  assert.ok(!existsSync(join(repo, '.git', 'strategic-programming')));
+});
+
 test('vendored paths are not measured, and a huge diff gets a one-line note in the hook', () => {
   const repo = makeHookRepo();
   write(repo, 'apps/x/node_modules.root-owned-2026-10-30/pkg/index.js', lines(30));

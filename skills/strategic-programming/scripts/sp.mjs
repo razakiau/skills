@@ -647,7 +647,7 @@ function dupLine(dup, why) {
   return `duplicates: ${dup.count} new (${shown.join('; ')}${dup.count > 5 ? '; …' : ''})`;
 }
 
-const USAGE = 'usage: node sp.mjs start | audit [--json] [--dup] [--base <ref>] | hook | turn | ask | asked | edited\n';
+const USAGE = 'usage: node sp.mjs start | audit [--json] [--dup] [--base <ref>] | hook | turn | session | ask | asked | edited\n';
 
 // `--base <ref>` measures from the merge base of HEAD with <ref>, whatever `start` recorded:
 // the whole branch, when several agents each ran `start` in one worktree.
@@ -871,6 +871,27 @@ function edited() {
     mkdirSync(dirname(file), { recursive: true });
     appendFileSync(file, fresh.map((t) => `${t}\n`).join(''));
     return null;
+  });
+}
+
+// SessionStart: the session's first turn start. Seen in three sessions on one machine since
+// 29 Nov 2026: Copilot CLI did not run the plugin's UserPromptSubmit hook for a session's first
+// prompt (cause unknown), so the first turn had no turn start and was measured from the base, the
+// whole branch. Only a fresh start counts (Copilot CLI's `new`, Claude Code's `startup`): a resume
+// or a compact can come mid-turn, after a write the hook did not see, and a snapshot then would
+// hold it. An existing turn start is never replaced, and a repo the session already wrote in gets
+// none. Prints {}.
+const FRESH_STARTS = new Set(['new', 'startup']);
+function session() {
+  silently(() => {
+    const payload = readPayload();
+    if (!payload || !FRESH_STARTS.has(payload.source)) return;
+    const own = repoPaths(typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd(), { mkdir: false });
+    const written = own ? editedTops(own, payload) ?? [] : [];
+    for (const paths of hookRepos(payload, { all: true })) {
+      const file = turnFile(paths, payload);
+      if (file && !written.includes(paths.top) && !existsSync(file)) writeFileSync(file, `${codeSnapshot(paths)}\n`);
+    }
   });
 }
 
@@ -1316,6 +1337,7 @@ try {
   else if (cmd === 'audit') audit(rest);
   else if (cmd === 'hook') hook();
   else if (cmd === 'turn') turn();
+  else if (cmd === 'session') session();
   else if (cmd === 'ask') ask();
   else if (cmd === 'asked') asked();
   else if (cmd === 'edited') edited();
