@@ -1316,14 +1316,29 @@ test('without SessionStart, a first shell call that writes code unseen is still 
   assert.match(out.reason, /\nA src\/gen\.ts \+4 -0\n/);
 });
 
-test('a resumed session that already wrote in a repo gets no turn start there from SessionStart', () => {
+test('a session start that comes after the session wrote in a repo gives no turn start there', () => {
   const repo = makeHookRepo();
-  const s = { cwd: repo, session_id: 'resumed' };
+  const s = { cwd: repo, session_id: 'late' };
   full(repo);
   edited({ ...s, tool_name: 'Edit', tool_input: { file_path: join(repo, 'a.ts') } });
-  assert.deepEqual(sessionStart({ ...s, source: 'resume' }), {});
-  assert.ok(!existsSync(join(stateOf(repo), `turn-${sidHash('resumed')}`)), readdirSync(stateOf(repo)).join());
+  assert.deepEqual(sessionStart({ ...s, source: 'new' }), {});
+  assert.ok(!existsSync(join(stateOf(repo), `turn-${sidHash('late')}`)));
   assert.equal(hook(s).decision, 'block', 'its writes are still measured, from the base');
+});
+
+test('only a fresh session start gives a turn start: a resume or a compact can follow an unseen write', () => {
+  const repo = makeHookRepo();
+  const s = { cwd: repo, sessionId: 'mid' };
+  write(repo, 'src/gen.ts', lines(4));
+  edited({ ...s, toolName: 'bash', toolArgs: JSON.stringify({ command: 'node gen.mjs' }) });
+  for (const source of ['resume', 'compact', 'clear', undefined]) assert.deepEqual(sessionStart({ ...s, source }), {});
+  assert.ok(!existsSync(join(stateOf(repo), `turn-${sidHash('mid')}`)));
+  const out = hook(s);
+  assert.equal(out.decision, 'block');
+  assert.match(out.reason, /\nA src\/gen\.ts \+4 -0\n/);
+  const other = makeHookRepo();
+  assert.deepEqual(sessionStart({ cwd: other, session_id: 'cc', source: 'startup' }), {});
+  assert.ok(existsSync(join(stateOf(other), `turn-${sidHash('cc')}`)), 'Claude Code names a fresh start "startup"');
 });
 
 test('session outside a repo, or in a repo without a code map, prints {} and writes no state', () => {

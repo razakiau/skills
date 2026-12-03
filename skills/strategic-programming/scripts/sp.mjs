@@ -877,12 +877,15 @@ function edited() {
 // SessionStart: the session's first turn start. Seen in three sessions on one machine since
 // 29 Nov 2026: Copilot CLI did not run the plugin's UserPromptSubmit hook for a session's first
 // prompt (cause unknown), so the first turn had no turn start and was measured from the base, the
-// whole branch. An existing turn start is never replaced, and a repo the session already wrote in
-// (a resume) gets none: a snapshot now would hold its writes. Prints {}.
+// whole branch. Only a fresh start counts (Copilot CLI's `new`, Claude Code's `startup`): a resume
+// or a compact can come mid-turn, after a write the hook did not see, and a snapshot then would
+// hold it. An existing turn start is never replaced, and a repo the session already wrote in gets
+// none. Prints {}.
+const FRESH_STARTS = new Set(['new', 'startup']);
 function session() {
   silently(() => {
     const payload = readPayload();
-    if (!payload) return;
+    if (!payload || !FRESH_STARTS.has(payload.source)) return;
     const own = repoPaths(typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd(), { mkdir: false });
     const written = own ? editedTops(own, payload) ?? [] : [];
     for (const paths of hookRepos(payload, { all: true })) {
