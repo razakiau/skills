@@ -1270,6 +1270,41 @@ test('a session that only read in a stacked worktree is handed no audit of the p
   assert.ok(!later.reason.includes('src/p0.ts'), later.reason);
 });
 
+const sessionStart = (payload) => call('session', payload);
+
+test('a session whose first tool call writes after SessionStart is asked about what it wrote only', () => {
+  const { wt } = makeStackedWorktree();
+  const s = { cwd: wt, sessionId: 'chat-d' };
+  assert.deepEqual(sessionStart({ ...s, source: 'new', initialPrompt: 'go', timestamp: Date.now() }), {});
+  full(wt);
+  edited({ ...s, toolName: 'edit', toolArgs: JSON.stringify({ path: join(wt, 'a.ts') }) });
+  const out = hook(s);
+  assert.equal(out.decision, 'block');
+  assert.ok(out.reason.startsWith('strategic-programming audit (see the strategic-programming skill):\nthis session\'s change: '), out.reason);
+  assert.match(out.reason, /\nM a\.ts \+1 -0\n/);
+  assert.ok(!out.reason.includes('src/p'), out.reason);
+});
+
+test('a SessionStart with a turn record already there leaves it byte for byte', () => {
+  const repo = makeHookRepo();
+  const s = { cwd: repo, session_id: 's1' };
+  turn(s);
+  const file = join(stateOf(repo), `turn-${sidHash('s1')}`);
+  const before = readFileSync(file);
+  full(repo);
+  for (const source of ['resume', 'compact', 'new']) assert.deepEqual(sessionStart({ ...s, source }), {});
+  assert.deepEqual(readFileSync(file), before);
+  assert.equal(hook(s).decision, 'block', 'the edits since the turn start still count');
+  assert.deepEqual(sessionStart({ cwd: repo, source: 'new' }), {}, 'no session id: nothing');
+  assert.deepEqual(sessionStart('not json'), {});
+});
+
+test('the plugin runs sp.mjs session at SessionStart', () => {
+  const hooks = JSON.parse(readFileSync(join(dirname(SP), '..', '..', '..', 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const commands = hooks.SessionStart.flatMap((e) => e.hooks.map((h) => h.command));
+  assert.ok(commands.some((c) => /strategic-programming\/scripts\/sp\.mjs" session$/.test(c)), commands.join('\n'));
+});
+
 test('a session whose first tool call wrote in a repo is still measured from the base there', () => {
   const { wt } = makeStackedWorktree();
   const s = { cwd: wt, sessionId: 'chat-c' };
